@@ -18,7 +18,13 @@
 extern "C" {
 #endif
 
-#define HERDR_MAX_AGENTS      16   /* por host */
+/* Por host. A ponte manda todos e o excedente some calado, então o teto
+ * precisa cobrir quem roda dezenas de sessões. Cada unidade custa ~1 KB de RAM
+ * interna (modelo, parse e UI × CFG_MAX_HOSTS); o Cardputer, sem PSRAM,
+ * baixa via -D no platformio.ini. */
+#ifndef HERDR_MAX_AGENTS
+#define HERDR_MAX_AGENTS      32
+#endif
 #define HERDR_MAX_AGENTS_TOTAL (HERDR_MAX_AGENTS * CFG_MAX_HOSTS)
 #define HERDR_ID_LEN          24
 #define HERDR_NAME_LEN        32

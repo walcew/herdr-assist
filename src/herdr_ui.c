@@ -725,12 +725,16 @@ static void refresh_home(void)
         host_widget_t *hw = &s_hw[w];
         herdr_conn_state_t conn = herdr_model_get_conn(hw->host);
         int n = 0;
-        for (int i = 0; i < s_ui_agent_count && n < HEAT_CELLS; i++) {
+        for (int i = 0; i < s_ui_agent_count; i++) {
             /* machine "" = os do próprio host; só o card daquela máquina os conta */
             if (s_ui_agents[i].host == hw->host &&
                 strcmp(s_ui_agents[i].machine, hw->machine) == 0) {
-                lv_obj_set_style_bg_color(hw->cells[n++],
-                                          ui_status_color(s_ui_agents[i].status), 0);
+                /* o mapa tem HEAT_CELLS células; o contador abaixo conta todos */
+                if (n < HEAT_CELLS) {
+                    lv_obj_set_style_bg_color(hw->cells[n],
+                                              ui_status_color(s_ui_agents[i].status), 0);
+                }
+                n++;
             }
         }
         lv_color_t empty = conn == HERDR_CONN_ONLINE ? UI_CELL : UI_CELL_OFF;
