@@ -28,15 +28,21 @@
 
 #define DETAIL_POLL_TICKS 20   /* 20 x 150ms = 3s entre read_pane */
 #define SCROLL_POLL_TICKS 2    /* rolando, a tela nova vem em 300ms */
-#define HEAT_CELLS        12   /* células do mapa de calor por host */
+#define HEAT_COLS         16
+#define HEAT_CELLS        (HEAT_COLS * 2)   /* mapa de calor: duas fileiras */
+#define STATUS_BUCKETS    4    /* bloqueada, concluída, trabalhando, ociosa */
 #define ACTION_BAR_H      48
+#define SESS_CHIP_H       44   /* filtros por status, abaixo da topbar */
+#define SESS_LIST_Y       (UI_TOPBAR_H + SESS_CHIP_H + 6)
+#define SESS_TILE_GAP     4    /* respiro entre os blocos do mosaico */
+#define SESS_TILE_H       44   /* alvo de toque mínimo */
 /* Medidas da home: as duas primeiras entram no cálculo do slot do avatar
    (avatar_slot_h(), em avatar.h), então mexer aqui pede conferir lá. */
 #define HOME_PAD_TOP      20
 #define HOME_HERO_H       62   /* faixa do relógio, do sino e do cadeado */
 #define HOME_PAD_X        12
 #define HOME_GAP          12   /* respiro entre os blocos da home */
-#define HOST_CARD_H       60
+#define HOST_CARD_H       110
 #define HOST_CARD_GAP     6
 
 /* --- telas --- */
@@ -63,6 +69,8 @@ typedef struct {
     int       host;
     char      machine[16];
     lv_obj_t *status;
+    lv_obj_t *segs[STATUS_BUCKETS];     /* barra proporcional por status */
+    lv_obj_t *legend[STATUS_BUCKETS];   /* "● n" de cada status */
     lv_obj_t *cells[HEAT_CELLS];
 } host_widget_t;
 static host_widget_t s_hw[HOST_CARDS_MAX];
@@ -73,8 +81,14 @@ static lv_coord_t s_host_area_w;
 static lv_obj_t *s_sess_list;
 static lv_obj_t *s_lbl_group;   /* ícone do botão de agrupamento */
 static lv_obj_t *s_lbl_sort;    /* ícone do botão de ordenação */
+static lv_obj_t *s_lbl_view;    /* ícone do botão lista/mosaico */
 static bool s_group_by_host = true;
 static bool s_sort_priority;
+static bool s_view_grid;
+/* Filtro por status (bit = status_bucket). Abre só no que pede ação. */
+static uint8_t s_filter = (1u << 0) | (1u << 1);
+static lv_obj_t *s_chip[STATUS_BUCKETS];
+static lv_obj_t *s_chip_lbl[STATUS_BUCKETS];
 
 /* Cronômetros das sessões em "working". O since fica junto do ponteiro em vez
    de um índice para s_ui_agents: aquele array é recopiado a cada geração nova,
@@ -169,6 +183,16 @@ static int status_rank(const char *status)
     if (strcmp(status, "idle") == 0)    return 3;
     return 4;
 }
+
+/** Status agrupado nos 4 baldes do filtro e da home; desconhecido conta como ocioso. */
+static int status_bucket(const char *status)
+{
+    int r = status_rank(status);
+    return r < STATUS_BUCKETS ? r : STATUS_BUCKETS - 1;
+}
+
+/* Nome canônico de cada balde, para ui_status_color. */
+static const char *const BUCKET_STATUS[STATUS_BUCKETS] = {"blocked", "done", "working", "idle"};
 
 /* ---------- navegação ---------- */
 
@@ -389,6 +413,21 @@ static void update_toolbar_icons(void)
 {
     lv_label_set_text(s_lbl_group, s_group_by_host ? UI_ICON_GROUPED : UI_ICON_FLAT);
     lv_label_set_text(s_lbl_sort, s_sort_priority ? UI_ICON_SORT_PRI : UI_ICON_SORT_NAT);
+    lv_label_set_text(s_lbl_view, s_view_grid ? UI_ICON_GRID : LV_SYMBOL_LIST);
+}
+
+static void toggle_view_cb(lv_event_t *e)
+{
+    (void)e;
+    s_view_grid = !s_view_grid;
+    update_toolbar_icons();
+    rebuild_session_rows();
+}
+
+static void chip_clicked_cb(lv_event_t *e)
+{
+    s_filter ^= (uint8_t)(1u << (int)(intptr_t)lv_event_get_user_data(e));
+    rebuild_session_rows();
 }
 
 static void toggle_group_cb(lv_event_t *e)
@@ -520,7 +559,7 @@ static void fill_host_cards(void)
 
     /* Clampado no passo de projeto: em retrato sobra espaço e o tamanho de hoje
        é o desejado; em paisagem a coluna é estreita e as células encolhem. */
-    lv_coord_t step = LV_MIN(21, (s_host_area_w - 24) / HEAT_CELLS);
+    lv_coord_t step = LV_MIN(17, (s_host_area_w - 24) / HEAT_COLS);
     lv_coord_t cell = step - 4;
     /* Só em paisagem, onde a coluna é alta e os cards colados no topo destoariam
        do mascote ao lado; centrados, os dois blocos ficam na mesma linha. Em
@@ -554,13 +593,47 @@ static void fill_host_cards(void)
         lv_obj_set_style_text_color(hw->status, UI_MUTED, 0);
         lv_obj_align(hw->status, LV_ALIGN_TOP_RIGHT, 0, 0);
 
+        /* Barra proporcional: um segmento por status, largura pelo flex_grow.
+           Diz a proporção com qualquer número de sessões; a grade abaixo só
+           mostra as HEAT_CELLS primeiras. */
+        lv_obj_t *bar = ui_plain(card);
+        lv_obj_set_size(bar, LV_PCT(100), 8);
+        lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 0, 22);
+        lv_obj_set_style_bg_color(bar, UI_CELL, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(bar, 4, 0);
+        lv_obj_set_style_clip_corner(bar, true, 0);
+        lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(bar, 2, 0);
+        lv_coord_t grid_y = 38;
+        lv_obj_t *legend = ui_plain(card);
+        lv_obj_set_size(legend, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_align(legend, LV_ALIGN_TOP_LEFT, 0, grid_y + 2 * step + 3);
+        lv_obj_set_flex_flow(legend, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(legend, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        for (int b = 0; b < STATUS_BUCKETS; b++) {
+            lv_color_t color = ui_status_color(BUCKET_STATUS[b]);
+            hw->segs[b] = ui_plain(bar);
+            lv_obj_set_height(hw->segs[b], LV_PCT(100));
+            lv_obj_set_style_bg_color(hw->segs[b], color, 0);
+            lv_obj_set_style_bg_opa(hw->segs[b], LV_OPA_COVER, 0);
+            lv_obj_add_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
+
+            hw->legend[b] = lv_label_create(legend);
+            lv_label_set_text(hw->legend[b], "");
+            lv_obj_set_style_text_font(hw->legend[b], &lv_font_ui_12, 0);
+            lv_obj_set_style_text_color(hw->legend[b], color, 0);
+        }
+
         for (int c = 0; c < HEAT_CELLS; c++) {
             hw->cells[c] = lv_obj_create(card);
             lv_obj_set_size(hw->cells[c], cell, cell);
-            lv_obj_set_style_radius(hw->cells[c], 4, 0);
+            lv_obj_set_style_radius(hw->cells[c], 3, 0);
             lv_obj_set_style_border_width(hw->cells[c], 0, 0);
             lv_obj_set_style_bg_color(hw->cells[c], UI_CELL, 0);
-            lv_obj_align(hw->cells[c], LV_ALIGN_TOP_LEFT, c * step, 23);
+            lv_obj_align(hw->cells[c], LV_ALIGN_TOP_LEFT, (c % HEAT_COLS) * step,
+                         grid_y + (c / HEAT_COLS) * step);
             lv_obj_clear_flag(hw->cells[c], LV_OBJ_FLAG_SCROLLABLE);
         }
     }
@@ -724,22 +797,39 @@ static void refresh_home(void)
     for (int w = 0; w < s_hw_count; w++) {
         host_widget_t *hw = &s_hw[w];
         herdr_conn_state_t conn = herdr_model_get_conn(hw->host);
+        /* Células agrupadas por status, na mesma ordem da barra, para as duas
+           lerem igual; o contador e a barra contam todos, a grade só as
+           HEAT_CELLS primeiras. machine "" = os do próprio host. */
         int n = 0;
-        for (int i = 0; i < s_ui_agent_count; i++) {
-            /* machine "" = os do próprio host; só o card daquela máquina os conta */
-            if (s_ui_agents[i].host == hw->host &&
-                strcmp(s_ui_agents[i].machine, hw->machine) == 0) {
-                /* o mapa tem HEAT_CELLS células; o contador abaixo conta todos */
+        int count[STATUS_BUCKETS] = {0};
+        for (int b = 0; b < STATUS_BUCKETS; b++) {
+            for (int i = 0; i < s_ui_agent_count; i++) {
+                const herdr_agent_t *a = &s_ui_agents[i];
+                if (a->host != hw->host || strcmp(a->machine, hw->machine) != 0 ||
+                    status_bucket(a->status) != b) {
+                    continue;
+                }
                 if (n < HEAT_CELLS) {
-                    lv_obj_set_style_bg_color(hw->cells[n],
-                                              ui_status_color(s_ui_agents[i].status), 0);
+                    lv_obj_set_style_bg_color(hw->cells[n], ui_status_color(a->status), 0);
                 }
                 n++;
+                count[b]++;
             }
         }
         lv_color_t empty = conn == HERDR_CONN_ONLINE ? UI_CELL : UI_CELL_OFF;
         for (int c = n; c < HEAT_CELLS; c++) {
             lv_obj_set_style_bg_color(hw->cells[c], empty, 0);
+        }
+        for (int b = 0; b < STATUS_BUCKETS; b++) {
+            if (count[b]) {
+                /* flex_grow é uint8_t; o teto de agentes por host cabe nele */
+                lv_obj_set_flex_grow(hw->segs[b], (uint8_t)count[b]);
+                lv_obj_clear_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
+                lv_label_set_text_fmt(hw->legend[b], "\xE2\x97\x8F %d", count[b]);
+            } else {
+                lv_obj_add_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
+                lv_label_set_text(hw->legend[b], "");
+            }
         }
         if (conn == HERDR_CONN_ONLINE) {
             lv_label_set_text_fmt(hw->status, "%d %s", n,
@@ -764,15 +854,42 @@ static void build_sessions(void)
     lv_obj_t *bar = ui_topbar(s_sessions, T(STR_TAB_SESSIONS), NULL);
     /* em paisagem o dock fica em pé à esquerda: título e lista saem de trás dele */
     lv_obj_set_style_pad_left(bar, UI_TOPBAR_PAD + UI_DOCK_W, 0);
+    s_lbl_view = lv_obj_get_child(ui_icon_btn(bar, "", toggle_view_cb, NULL), 0);
     s_lbl_group = lv_obj_get_child(ui_icon_btn(bar, "", toggle_group_cb, NULL), 0);
     s_lbl_sort = lv_obj_get_child(ui_icon_btn(bar, "", toggle_sort_cb, NULL), 0);
     update_toolbar_icons();
 
+    /* Filtros: um botão por status com a contagem; o toque liga/desliga o
+       status na lista e no mosaico. Sem rótulo: a cor é a mesma do ponto de
+       cada linha, e o "● n" cabe em retrato com 4 lado a lado. */
+    lv_obj_t *chips = ui_plain(s_sessions);
+    lv_obj_set_size(chips, LV_HOR_RES, SESS_CHIP_H);
+    lv_obj_align(chips, LV_ALIGN_TOP_MID, 0, UI_TOPBAR_H);
+    lv_obj_set_style_pad_left(chips, UI_PAD + UI_DOCK_W, 0);
+    lv_obj_set_style_pad_right(chips, UI_PAD, 0);
+    lv_obj_set_flex_flow(chips, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(chips, 4, 0);
+    for (int b = 0; b < STATUS_BUCKETS; b++) {
+        lv_obj_t *c = lv_btn_create(chips);
+        lv_obj_set_height(c, SESS_CHIP_H);
+        lv_obj_set_flex_grow(c, 1);
+        lv_obj_set_style_radius(c, 8, 0);
+        lv_obj_set_style_shadow_width(c, 0, 0);
+        lv_obj_set_style_border_width(c, 1, 0);
+        lv_obj_set_style_pad_all(c, 0, 0);
+        lv_obj_add_event_cb(c, chip_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)b);
+        s_chip[b] = c;
+        s_chip_lbl[b] = lv_label_create(c);
+        lv_obj_set_style_text_font(s_chip_lbl[b], &lv_font_ui_bold_16, 0);
+        lv_obj_center(s_chip_lbl[b]);
+    }
+
     s_sess_list = ui_plain(s_sessions);
-    lv_obj_set_size(s_sess_list, LV_HOR_RES, LV_VER_RES - UI_TOPBAR_H);
-    lv_obj_align(s_sess_list, LV_ALIGN_TOP_MID, 0, UI_TOPBAR_H);
+    lv_obj_set_size(s_sess_list, LV_HOR_RES, LV_VER_RES - SESS_LIST_Y);
+    lv_obj_align(s_sess_list, LV_ALIGN_TOP_MID, 0, SESS_LIST_Y);
     lv_obj_set_flex_flow(s_sess_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_sess_list, 4, 0);
+    lv_obj_set_style_pad_column(s_sess_list, SESS_TILE_GAP, 0);
     lv_obj_set_style_pad_left(s_sess_list, UI_PAD + UI_DOCK_W, 0);
     lv_obj_set_style_pad_right(s_sess_list, UI_PAD, 0);
     lv_obj_set_style_pad_bottom(s_sess_list, UI_DOCK_H, 0);
@@ -998,11 +1115,90 @@ static void refresh_session_timers(void)
     }
 }
 
+/* Mosaico: 3 colunas na largura útil da lista. */
+#define SESS_TILE_W ((SESS_ROW_W - 2 * SESS_TILE_GAP) / 3)
+
+/**
+ * Bloco do mosaico: só o nome e, em working, o cronômetro. O fundo leva a cor
+ * do status atenuada (ociosa fica no cinza do painel) para o mosaico ler como
+ * o mapa de calor da home; modelo, conta e contexto ficam na lista e no detalhe.
+ */
+static void add_session_tile(int flat_idx)
+{
+    const herdr_agent_t *a = &s_ui_agents[flat_idx];
+    bool has_timer = strcmp(a->status, "working") == 0 && a->since != 0 &&
+                     s_sess_timer_count < HERDR_MAX_AGENTS_TOTAL;
+    bool idle = status_bucket(a->status) == STATUS_BUCKETS - 1;
+
+    lv_obj_t *tile = lv_btn_create(s_sess_list);
+    lv_obj_set_size(tile, SESS_TILE_W, SESS_TILE_H);
+    lv_obj_set_style_bg_color(tile, idle ? UI_PANEL : ui_status_color(a->status), 0);
+    lv_obj_set_style_bg_opa(tile, idle ? LV_OPA_COVER : LV_OPA_20, 0);
+    lv_obj_set_style_radius(tile, 6, 0);
+    lv_obj_set_style_shadow_width(tile, 0, 0);
+    lv_obj_set_style_pad_all(tile, 0, 0);   /* mesmo motivo de add_session_row */
+    lv_obj_add_event_cb(tile, row_clicked_cb, LV_EVENT_CLICKED, (void *)(intptr_t)flat_idx);
+
+    lv_coord_t y = has_timer ? -8 : 0;
+    lv_obj_t *dot = lv_obj_create(tile);
+    lv_obj_set_size(dot, 8, 8);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(dot, 0, 0);
+    lv_obj_set_style_bg_color(dot, ui_status_color(a->status), 0);
+    lv_obj_align(dot, LV_ALIGN_LEFT_MID, 8, y);
+    lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *name = lv_label_create(tile);
+    lv_label_set_text(name, agent_project(a));
+    lv_obj_set_style_text_font(name, &lv_font_ui_12, 0);
+    lv_obj_set_style_text_color(name, UI_TEXT, 0);
+    lv_obj_set_width(name, SESS_TILE_W - 22 - 6);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 22, y);
+
+    if (has_timer) {
+        lv_obj_t *t = lv_label_create(tile);
+        set_elapsed_text(t, time(NULL), a->since);
+        lv_obj_set_style_text_font(t, &lv_font_ui_12, 0);
+        lv_obj_set_style_text_color(t, UI_MUTED, 0);
+        lv_obj_align(t, LV_ALIGN_LEFT_MID, 22, 9);
+        s_sess_timers[s_sess_timer_count].label = t;
+        s_sess_timers[s_sess_timer_count].since = a->since;
+        s_sess_timer_count++;
+    }
+}
+
+static void add_session_item(int flat_idx, bool multi_acct)
+{
+    if (s_view_grid) {
+        add_session_tile(flat_idx);
+    } else {
+        add_session_row(flat_idx, multi_acct);
+    }
+}
+
+/** Contagem e aparência dos filtros: ligado ganha a borda na cor do status. */
+static void update_chips(void)
+{
+    int count[STATUS_BUCKETS] = {0};
+    for (int i = 0; i < s_ui_agent_count; i++) {
+        count[status_bucket(s_ui_agents[i].status)]++;
+    }
+    for (int b = 0; b < STATUS_BUCKETS; b++) {
+        bool on = s_filter & (1u << b);
+        lv_color_t color = ui_status_color(BUCKET_STATUS[b]);
+        lv_label_set_text_fmt(s_chip_lbl[b], "\xE2\x97\x8F %d", count[b]);
+        lv_obj_set_style_text_color(s_chip_lbl[b], on ? color : UI_MUTED, 0);
+        lv_obj_set_style_bg_color(s_chip[b], on ? UI_PANEL : UI_BG, 0);
+        lv_obj_set_style_border_color(s_chip[b], on ? color : UI_BORDER, 0);
+    }
+}
+
 /**
  * Preenche `out` com os índices dos agentes a exibir.
  *
  * host < 0 pega todos; machine != NULL fica só com os daquela máquina ("" =
- * os do próprio host). No modo prioridade os bloqueados sobem, mantendo a
+ * os do próprio host). Só entra quem passa no filtro de status. No modo prioridade os bloqueados sobem, mantendo a
  * ordem original entre iguais (ordenação estável por seleção).
  */
 static int collect_agents(int host, const char *machine, int *out, int max)
@@ -1010,7 +1206,8 @@ static int collect_agents(int host, const char *machine, int *out, int max)
     int n = 0;
     for (int i = 0; i < s_ui_agent_count && n < max; i++) {
         if ((host < 0 || s_ui_agents[i].host == host) &&
-            (!machine || strcmp(s_ui_agents[i].machine, machine) == 0)) {
+            (!machine || strcmp(s_ui_agents[i].machine, machine) == 0) &&
+            (s_filter & (1u << status_bucket(s_ui_agents[i].status)))) {
             out[n++] = i;
         }
     }
@@ -1053,6 +1250,7 @@ static void add_section_label(lv_obj_t *parent, const char *text, const char *ri
 static void add_muted_line(const char *text)
 {
     lv_obj_t *l = lv_label_create(s_sess_list);
+    lv_obj_set_width(l, LV_PCT(100));   /* no mosaico, linha própria */
     lv_label_set_text(l, text);
     lv_obj_set_style_text_font(l, &lv_font_ui_12, 0);
     lv_obj_set_style_text_color(l, UI_MUTED, 0);
@@ -1066,6 +1264,10 @@ static void rebuild_session_rows(void)
     s_last_timer_sec = 0;
     const panel_cfg_t *cfg = panel_cfg_get();
     int order[HERDR_MAX_AGENTS_TOTAL];
+    update_chips();
+    /* mosaico quebra em linhas; seção e aviso ocupam 100% e ficam sozinhos */
+    lv_obj_set_flex_flow(s_sess_list, s_view_grid ? LV_FLEX_FLOW_ROW_WRAP
+                                                  : LV_FLEX_FLOW_COLUMN);
 
     /* multi_acct: há >1 conta distinta entre os agentes visíveis? calculado
        uma vez ao reconstruir a lista, análogo ao multi da Dash. Contas vazias
@@ -1099,10 +1301,10 @@ static void rebuild_session_rows(void)
     if (!s_group_by_host) {
         int n = collect_agents(-1, NULL, order, HERDR_MAX_AGENTS_TOTAL);
         if (n == 0) {
-            add_muted_line(T(STR_NO_SESSIONS));
+            add_muted_line(s_ui_agent_count ? T(STR_FILTERED_OUT) : T(STR_NO_SESSIONS));
         }
         for (int i = 0; i < n; i++) {
-            add_session_row(order[i], multi_acct);
+            add_session_item(order[i], multi_acct);
         }
         return;
     }
@@ -1119,9 +1321,13 @@ static void rebuild_session_rows(void)
         add_section_label(s_sess_list, host_label(h), conn_text, conn_color);
         int n = collect_agents(h, "", order, HERDR_MAX_AGENTS_TOTAL);
         for (int i = 0; i < n; i++) {
-            add_session_row(order[i], multi_acct);
+            add_session_item(order[i], multi_acct);
         }
-        bool any_remote = false;
+        int shown = n;
+        bool any_agent = false;   /* sem filtro: o host tem alguma sessão? */
+        for (int i = 0; i < s_ui_agent_count && !any_agent; i++) {
+            any_agent = s_ui_agents[i].host == h;
+        }
         /* Uma seção por máquina que o Herdr do host espelha, na ordem em que
            aparece; o status é o da conexão com o host, que é por onde ela vem. */
         for (int i = 0; i < s_ui_agent_count; i++) {
@@ -1129,7 +1335,6 @@ static void rebuild_session_rows(void)
             if (a->host != h || !a->machine[0]) {
                 continue;
             }
-            any_remote = true;
             bool seen = false;
             for (int j = 0; j < i && !seen; j++) {
                 seen = s_ui_agents[j].host == h &&
@@ -1138,14 +1343,19 @@ static void rebuild_session_rows(void)
             if (seen) {
                 continue;
             }
-            add_section_label(s_sess_list, a->machine, conn_text, conn_color);
             int m = collect_agents(h, a->machine, order, HERDR_MAX_AGENTS_TOTAL);
-            for (int k = 0; k < m; k++) {
-                add_session_row(order[k], multi_acct);
+            if (m == 0) {
+                continue;   /* tudo dela fora do filtro: nem o cabeçalho */
             }
+            add_section_label(s_sess_list, a->machine, conn_text, conn_color);
+            for (int k = 0; k < m; k++) {
+                add_session_item(order[k], multi_acct);
+            }
+            shown += m;
         }
-        if (n == 0 && !any_remote) {
-            add_muted_line(conn == HERDR_CONN_ONLINE ? T(STR_NO_SESSIONS)
+        if (shown == 0) {
+            add_muted_line(any_agent ? T(STR_FILTERED_OUT) :
+                           conn == HERDR_CONN_ONLINE ? T(STR_NO_SESSIONS)
                                                      : T(STR_WAITING_BRIDGE));
         }
     }

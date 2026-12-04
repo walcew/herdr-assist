@@ -46,6 +46,7 @@ typedef enum {
     /* --- sessões --- */                                                                    \
     X(TAB_SESSIONS,    "Sessions",                    "Sessões")                             \
     X(NO_SESSIONS,     "No active sessions.",         "Nenhuma sessão ativa.")               \
+    X(FILTERED_OUT,    "No sessions match the filters.", "Nenhuma sessão nos filtros.")      \
     X(WAITING_BRIDGE,  "Waiting for the bridge...",   "Aguardando a ponte...")               \
     /* --- dash --- */                                                                       \
     X(TAB_DASH,        "Dashboards",                  "Dashboards")                          \
