@@ -25,6 +25,7 @@
 #include "panel_cfg.h"
 #include "term_view.h"
 #include "ui_theme.h"
+#include "dev_shot.h"
 
 #define DETAIL_POLL_TICKS 20   /* 20 x 150ms = 3s entre read_pane */
 #define SCROLL_POLL_TICKS 2    /* rolando, a tela nova vem em 300ms */
@@ -42,7 +43,11 @@
 #define HOME_HERO_H       62   /* faixa do relógio, do sino e do cadeado */
 #define HOME_PAD_X        12
 #define HOME_GAP          12   /* respiro entre os blocos da home */
-#define HOST_CARD_H       110
+#define HOST_CARD_H       112  /* expandido: barra + grade + legenda */
+#define HOST_CARD_MIN_H   50   /* recolhido: nome, total e barra */
+/* Largura útil do card (padding de 12 de cada lado); a barra é dividida nela
+   em pixels porque o flex_grow arredonda para baixo e deixava sobra à direita. */
+#define HOST_BAR_W        (s_host_area_w - 24)
 #define HOST_CARD_GAP     6
 
 /* --- telas --- */
@@ -69,6 +74,9 @@ typedef struct {
     int       host;
     char      machine[16];
     lv_obj_t *status;
+    lv_obj_t *card;
+    lv_obj_t *details;                  /* grade + legenda, só expandido */
+    bool      expanded;
     lv_obj_t *segs[STATUS_BUCKETS];     /* barra proporcional por status */
     lv_obj_t *legend[STATUS_BUCKETS];   /* "● n" de cada status */
     lv_obj_t *cells[HEAT_CELLS];
@@ -550,10 +558,44 @@ static int list_host_cards(host_widget_t *out)
  * das células do mapa de calor sai dela, e o layout ainda não foi calculado
  * quando os cards nascem.
  */
+/** Toque no card: alterna entre só a barra e barra + grade + legenda. */
+static void host_card_toggle(host_widget_t *hw)
+{
+    hw->expanded = !hw->expanded;
+    lv_obj_set_height(hw->card, hw->expanded ? HOST_CARD_H : HOST_CARD_MIN_H);
+    if (hw->expanded) {
+        lv_obj_clear_flag(hw->details, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(hw->details, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void host_card_clicked_cb(lv_event_t *e)
+{
+    host_card_toggle(&s_hw[(int)(intptr_t)lv_event_get_user_data(e)]);
+}
+
+/** Objeto de layout que não rouba o toque do card. */
+static lv_obj_t *plain_passive(lv_obj_t *parent)
+{
+    lv_obj_t *o = ui_plain(parent);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    return o;
+}
+
 static void fill_host_cards(void)
 {
     host_widget_t keys[HOST_CARDS_MAX];
     int count = list_host_cards(keys);
+    /* o expandido sobrevive à remontagem (máquina remota que entra ou sai) */
+    for (int k = 0; k < count; k++) {
+        keys[k].expanded = false;
+        for (int w = 0; w < s_hw_count; w++) {
+            if (s_hw[w].host == keys[k].host && strcmp(s_hw[w].machine, keys[k].machine) == 0) {
+                keys[k].expanded = s_hw[w].expanded;
+            }
+        }
+    }
     lv_obj_clean(s_host_area);
     s_hw_count = 0;
 
@@ -565,21 +607,26 @@ static void fill_host_cards(void)
        do mascote ao lado; centrados, os dois blocos ficam na mesma linha. Em
        retrato a faixa é justa e a pilha segue do topo, como sempre foi. E com a
        coluna cheia volta ao topo nas duas: centrar o que não cabe empurraria o
-       primeiro card para fora e a rolagem começaria no meio da lista. */
+       primeiro card para fora e a rolagem começaria no meio da lista. Conta
+       com os cards recolhidos, o estado de partida. */
     bool center = ui_landscape() &&
-                  count * HOST_CARD_H + (count - 1) * HOST_CARD_GAP <= avatar_slot_h();
+                  count * HOST_CARD_MIN_H + (count - 1) * HOST_CARD_GAP <= avatar_slot_h();
     lv_obj_set_flex_align(s_host_area, center ? LV_FLEX_ALIGN_CENTER : LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
     for (int k = 0; k < count; k++) {
-        host_widget_t *hw = &s_hw[s_hw_count++];
+        host_widget_t *hw = &s_hw[s_hw_count];
         *hw = keys[k];
 
         lv_obj_t *card = ui_card(s_host_area, 8);
-        lv_obj_set_size(card, LV_PCT(100), HOST_CARD_H);
+        hw->card = card;
+        lv_obj_set_size(card, LV_PCT(100), hw->expanded ? HOST_CARD_H : HOST_CARD_MIN_H);
         lv_obj_set_style_pad_left(card, 12, 0);
         lv_obj_set_style_pad_right(card, 12, 0);
         lv_obj_set_style_pad_top(card, 10, 0);
+        lv_obj_add_event_cb(card, host_card_clicked_cb, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)s_hw_count);
+        s_hw_count++;
 
         lv_obj_t *name = lv_label_create(card);
         lv_label_set_text(name, hw->machine[0] ? hw->machine : host_label(hw->host));
@@ -593,29 +640,35 @@ static void fill_host_cards(void)
         lv_obj_set_style_text_color(hw->status, UI_MUTED, 0);
         lv_obj_align(hw->status, LV_ALIGN_TOP_RIGHT, 0, 0);
 
-        /* Barra proporcional: um segmento por status, largura pelo flex_grow.
-           Diz a proporção com qualquer número de sessões; a grade abaixo só
-           mostra as HEAT_CELLS primeiras. */
-        lv_obj_t *bar = ui_plain(card);
-        lv_obj_set_size(bar, LV_PCT(100), 8);
+        /* Barra proporcional: um segmento por status, largura calculada em
+           refresh_home. Diz a proporção com qualquer número de sessões; a grade
+           do card expandido só mostra as HEAT_CELLS primeiras. */
+        lv_obj_t *bar = plain_passive(card);
+        lv_obj_set_size(bar, HOST_BAR_W, 8);
         lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 0, 22);
         lv_obj_set_style_bg_color(bar, UI_CELL, 0);
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(bar, 4, 0);
+        lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_clip_corner(bar, true, 0);
-        lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
-        lv_obj_set_style_pad_column(bar, 2, 0);
-        lv_coord_t grid_y = 38;
-        lv_obj_t *legend = ui_plain(card);
+
+        /* Detalhes do card expandido: grade e legenda, escondidos juntos. */
+        lv_coord_t grid_h = 2 * step - 4;
+        hw->details = plain_passive(card);
+        lv_obj_set_size(hw->details, LV_PCT(100), grid_h + 4 + 16);
+        lv_obj_align(hw->details, LV_ALIGN_TOP_LEFT, 0, 40);
+        if (!hw->expanded) {
+            lv_obj_add_flag(hw->details, LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_t *legend = plain_passive(hw->details);
         lv_obj_set_size(legend, LV_PCT(100), LV_SIZE_CONTENT);
-        lv_obj_align(legend, LV_ALIGN_TOP_LEFT, 0, grid_y + 2 * step + 3);
+        lv_obj_align(legend, LV_ALIGN_TOP_LEFT, 0, grid_h + 6);
         lv_obj_set_flex_flow(legend, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(legend, LV_FLEX_ALIGN_SPACE_BETWEEN,
+        lv_obj_set_flex_align(legend, LV_FLEX_ALIGN_CENTER,
                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(legend, 16, 0);
         for (int b = 0; b < STATUS_BUCKETS; b++) {
             lv_color_t color = ui_status_color(BUCKET_STATUS[b]);
-            hw->segs[b] = ui_plain(bar);
-            lv_obj_set_height(hw->segs[b], LV_PCT(100));
+            hw->segs[b] = plain_passive(bar);
             lv_obj_set_style_bg_color(hw->segs[b], color, 0);
             lv_obj_set_style_bg_opa(hw->segs[b], LV_OPA_COVER, 0);
             lv_obj_add_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
@@ -624,17 +677,16 @@ static void fill_host_cards(void)
             lv_label_set_text(hw->legend[b], "");
             lv_obj_set_style_text_font(hw->legend[b], &lv_font_ui_12, 0);
             lv_obj_set_style_text_color(hw->legend[b], color, 0);
+            lv_obj_add_flag(hw->legend[b], LV_OBJ_FLAG_HIDDEN);
         }
 
         for (int c = 0; c < HEAT_CELLS; c++) {
-            hw->cells[c] = lv_obj_create(card);
+            hw->cells[c] = plain_passive(hw->details);
             lv_obj_set_size(hw->cells[c], cell, cell);
             lv_obj_set_style_radius(hw->cells[c], 3, 0);
-            lv_obj_set_style_border_width(hw->cells[c], 0, 0);
             lv_obj_set_style_bg_color(hw->cells[c], UI_CELL, 0);
-            lv_obj_align(hw->cells[c], LV_ALIGN_TOP_LEFT, (c % HEAT_COLS) * step,
-                         grid_y + (c / HEAT_COLS) * step);
-            lv_obj_clear_flag(hw->cells[c], LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_bg_opa(hw->cells[c], LV_OPA_COVER, 0);
+            lv_obj_set_pos(hw->cells[c], (c % HEAT_COLS) * step, (c / HEAT_COLS) * step);
         }
     }
 
@@ -820,16 +872,30 @@ static void refresh_home(void)
         for (int c = n; c < HEAT_CELLS; c++) {
             lv_obj_set_style_bg_color(hw->cells[c], empty, 0);
         }
+        /* Segmentos em pixels, 2 px de vão entre eles; o último visível leva
+           o resto da divisão para a barra fechar na ponta arredondada. */
+        int visible = 0, last = -1;
         for (int b = 0; b < STATUS_BUCKETS; b++) {
             if (count[b]) {
-                /* flex_grow é uint8_t; o teto de agentes por host cabe nele */
-                lv_obj_set_flex_grow(hw->segs[b], (uint8_t)count[b]);
-                lv_obj_clear_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
-                lv_label_set_text_fmt(hw->legend[b], "\xE2\x97\x8F %d", count[b]);
-            } else {
-                lv_obj_add_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
-                lv_label_set_text(hw->legend[b], "");
+                visible++;
+                last = b;
             }
+        }
+        lv_coord_t avail = HOST_BAR_W - 2 * (visible > 0 ? visible - 1 : 0);
+        lv_coord_t x = 0;
+        for (int b = 0; b < STATUS_BUCKETS; b++) {
+            if (!count[b]) {
+                lv_obj_add_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(hw->legend[b], LV_OBJ_FLAG_HIDDEN);
+                continue;
+            }
+            lv_coord_t w = b == last ? HOST_BAR_W - x : avail * count[b] / n;
+            lv_obj_set_pos(hw->segs[b], x, 0);
+            lv_obj_set_size(hw->segs[b], w, 8);
+            lv_obj_clear_flag(hw->segs[b], LV_OBJ_FLAG_HIDDEN);
+            x += w + 2;
+            lv_label_set_text_fmt(hw->legend[b], "\xE2\x97\x8F %d", count[b]);
+            lv_obj_clear_flag(hw->legend[b], LV_OBJ_FLAG_HIDDEN);
         }
         if (conn == HERDR_CONN_ONLINE) {
             lv_label_set_text_fmt(hw->status, "%d %s", n,
@@ -1152,7 +1218,8 @@ static void add_session_tile(int flat_idx)
     lv_label_set_text(name, agent_project(a));
     lv_obj_set_style_text_font(name, &lv_font_ui_12, 0);
     lv_obj_set_style_text_color(name, UI_TEXT, 0);
-    lv_obj_set_width(name, SESS_TILE_W - 22 - 6);
+    /* altura de uma linha: sem ela o LONG_DOT quebra o nome em vez de cortar */
+    lv_obj_set_size(name, SESS_TILE_W - 22 - 6, lv_font_get_line_height(&lv_font_ui_12));
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
     lv_obj_align(name, LV_ALIGN_LEFT_MID, 22, y);
 
@@ -2223,6 +2290,22 @@ static void ui_timer_cb(lv_timer_t *timer)
        com as mudanças de estado, e esse return é o caminho da maioria dos ticks */
     refresh_session_timers();
     refresh_lock_icon();   /* o prazo vence pelo tempo, não pelo modelo */
+#ifdef HERDR_DEV_SHOT
+    /* comandos de scripts/dev_shot.py: navegar sem tocar na tela e capturar */
+    char cmd = dev_shot_take_cmd();
+    if (cmd == 'p') {
+        dev_shot_dump();
+    } else if (cmd == 'h' || cmd == 's' || cmd == 'd') {
+        show_tab(cmd == 'h' ? UI_TAB_HOME : cmd == 's' ? UI_TAB_SESSIONS : UI_TAB_DASH);
+    } else if (cmd == 'v') {
+        toggle_view_cb(NULL);
+    } else if (cmd == 'x' && s_hw_count) {
+        host_card_toggle(&s_hw[0]);
+    } else if (cmd >= '0' && cmd < '0' + STATUS_BUCKETS) {
+        s_filter ^= (uint8_t)(1u << (cmd - '0'));
+        rebuild_session_rows();
+    }
+#endif
 
     if (s_detail_open && ++s_poll_tick >= DETAIL_POLL_TICKS) {
         s_poll_tick = 0;
@@ -2281,4 +2364,7 @@ void herdr_ui_init(void)
     /* 150ms: o tick quase sempre sai no early-out por geração; o que importa
        é encurtar a janela entre o push da ponte e o refresh da tela. */
     lv_timer_create(ui_timer_cb, 150, NULL);
+#ifdef HERDR_DEV_SHOT
+    dev_shot_init();
+#endif
 }
